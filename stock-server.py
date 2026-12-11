@@ -3871,23 +3871,22 @@ _NO_KEY_MSG = (
     'Then restart stock-server.py.'
 )
 
+def _get_ai_providers():
+    """All configured providers in priority order: Gemini → Groq (Llama) → DeepSeek → Anthropic."""
+    order = [
+        ('gemini',    'GEMINI_API_KEY'),
+        ('groq',      'GROQ_API_KEY'),
+        ('deepseek',  'DEEPSEEK_API_KEY'),
+        ('anthropic', 'ANTHROPIC_API_KEY'),
+    ]
+    return [(p, os.environ[k]) for p, k in order if os.environ.get(k)]
+
+
 def _get_ai_provider():
-    """Return ('groq'|'gemini'|'deepseek'|'anthropic', key) or (None, None).
-    Priority: free Groq → free Gemini → cheap DeepSeek → paid Anthropic.
-    """
-    gk = os.environ.get('GROQ_API_KEY')
-    if gk:
-        return 'groq', gk
-    gmk = os.environ.get('GEMINI_API_KEY')
-    if gmk:
-        return 'gemini', gmk
-    dk = os.environ.get('DEEPSEEK_API_KEY')
-    if dk:
-        return 'deepseek', dk
-    ak = os.environ.get('ANTHROPIC_API_KEY')
-    if ak:
-        return 'anthropic', ak
-    return None, None
+    """Return ('gemini'|'groq'|'deepseek'|'anthropic', key) for the first configured
+    provider, or (None, None). Priority: Gemini → Groq → DeepSeek → Anthropic."""
+    providers = _get_ai_providers()
+    return providers[0] if providers else (None, None)
 
 def _stream_completion(provider, api_key, groq_model, system_prompt, messages, max_tokens, temperature=0.4, timeout=60):
     """Yields raw text deltas from whichever provider is active — keeps the SSE
@@ -3926,6 +3925,26 @@ def _stream_completion(provider, api_key, groq_model, system_prompt, messages, m
         ) as stream:
             for text in stream.text_stream:
                 yield text
+
+def _stream_with_fallback(system_prompt, messages, max_tokens,
+                          groq_model=GROQ_MODEL, temperature=0.4, timeout=60):
+    """Try each configured provider in order; fall back only if nothing was streamed yet."""
+    last_err = None
+    for provider, key in _get_ai_providers():
+        started = False
+        try:
+            for delta in _stream_completion(provider, key, groq_model, system_prompt,
+                                            messages, max_tokens, temperature, timeout):
+                started = True
+                yield delta
+            return
+        except Exception as e:
+            last_err = e
+            log.warning(f'{provider} failed ({e}), trying next provider')
+            if started:
+                raise
+    if last_err:
+        raise last_err
 
 def _fmt_large(v, currency=''):
     """Format large numbers: 1234567890 → ₹1,234 Cr  or  $1.23B"""
@@ -4607,8 +4626,8 @@ def api_chat():
     def generate():
         accumulated = []
         try:
-            for delta in _stream_completion(
-                provider, api_key, GROQ_MODEL, SYSTEM_PROMPT, messages, max_tok, temperature=0.4, timeout=60,
+            for delta in _stream_with_fallback(
+                SYSTEM_PROMPT, messages, max_tok, temperature=0.4, timeout=60,
             ):
                 accumulated.append(delta)
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
@@ -4770,8 +4789,8 @@ def api_watchlist_analysis():
 
     def generate():
         try:
-            for delta in _stream_completion(
-                provider, api_key, GROQ_MODEL, SYSTEM_PROMPT, messages, 1600, temperature=0.3, timeout=90,
+            for delta in _stream_with_fallback(
+                SYSTEM_PROMPT, messages, 1600, temperature=0.4, timeout=60,
             ):
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'symbols': symbols})}\n\n"
@@ -4842,8 +4861,8 @@ def api_recommendations():
 
     def generate():
         try:
-            for delta in _stream_completion(
-                provider, api_key, GROQ_MODEL, SYSTEM_PROMPT, messages, 1200, temperature=0.3, timeout=90,
+            for delta in _stream_with_fallback(
+                SYSTEM_PROMPT, messages, 1200, temperature=0.4, timeout=60,
             ):
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'universe': universe, 'symbols_analyzed': len(symbols)})}\n\n"
@@ -4961,8 +4980,8 @@ def api_predict(symbol: str):
 
     def generate():
         try:
-            for delta in _stream_completion(
-                provider, api_key, GROQ_MODEL, SYSTEM_PROMPT, messages, 1400, temperature=0.2, timeout=90,
+            for delta in _stream_with_fallback(
+                SYSTEM_PROMPT, messages, 1400, temperature=0.4, timeout=60,
             ):
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'symbol': symbol, 'ensemble': ensemble})}\n\n"
